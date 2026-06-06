@@ -1,0 +1,293 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: python-lambda-app
+  LAMBDA_FUNCTION_NAME: python-lambda-app
+  HEALTH_CHECK_URL: ${{ secrets.HEALTH_CHECK_URL }}
+  PYTHON_VERSION: "3.12"
+
+permissions:
+  id-token: write   # OIDC token for AWS auth — no static keys in secrets
+  contents: read
+
+jobs:
+  # ──────────────────────────────────────────────────────────────
+  # JOB 1 — Unit tests (runs on every push and PR)
+  # ──────────────────────────────────────────────────────────────
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run tests
+        run: uv run pytest tests/ --tb=short --cov=src --cov-report=xml --cov-fail-under=80
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        if: always()
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage.xml
+          fail_ci_if_error: false
+
+  # ──────────────────────────────────────────────────────────────
+  # JOB 2 — Lint + type check (runs on every push and PR)
+  # ──────────────────────────────────────────────────────────────
+  lint:
+    name: Lint & Type Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Lint (ruff)
+        run: uv run ruff check src tests
+
+      - name: Format check (ruff)
+        run: uv run ruff format --check src tests
+
+      - name: Type check (mypy)
+        run: uv run mypy
+
+  # ──────────────────────────────────────────────────────────────
+  # JOB 3 — Build Docker image and push to ECR (main only)
+  # ──────────────────────────────────────────────────────────────
+  build-and-push:
+    name: Build & Push to ECR
+    runs-on: ubuntu-latest
+    needs: [test, lint]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    outputs:
+      image-uri: ${{ steps.meta.outputs.image-uri }}
+      image-tag: ${{ steps.meta.outputs.image-tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          # No AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY — OIDC only
+
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Resolve image metadata
+        id: meta
+        run: |
+          SHA="${{ github.sha }}"
+          SHORT_SHA="${SHA:0:7}"
+          REGISTRY="${{ steps.ecr-login.outputs.registry }}"
+          IMAGE_URI="${REGISTRY}/${{ env.ECR_REPOSITORY }}:${SHORT_SHA}"
+          echo "image-uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+          echo "image-tag=${SHORT_SHA}"  >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image-uri }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false   # Lambda doesn't support multi-platform manifests
+          build-args: |
+            BUILD_SHA=${{ github.sha }}
+
+  # ──────────────────────────────────────────────────────────────
+  # JOB 3 — Manual approval gate before production deploy
+  # ──────────────────────────────────────────────────────────────
+  approve:
+    name: Manual Approval — Production
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: production   # GitHub Environment with required reviewers set
+    steps:
+      - name: Approval gate
+        run: echo "Approved by ${{ github.actor }} — deploying ${{ needs.build-and-push.outputs.image-tag }}"
+
+  # ──────────────────────────────────────────────────────────────
+  # JOB 4 — Deploy to Lambda
+  # ──────────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to Lambda
+    runs-on: ubuntu-latest
+    needs: [build-and-push, approve]
+    outputs:
+      previous-image-uri: ${{ steps.snapshot.outputs.previous-image-uri }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Snapshot current image (for rollback)
+        id: snapshot
+        run: |
+          CURRENT=$(aws lambda get-function \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --query 'Code.ImageUri' \
+            --output text 2>/dev/null || echo "")
+          echo "previous-image-uri=${CURRENT}" >> "$GITHUB_OUTPUT"
+
+      - name: Update Lambda image
+        run: |
+          aws lambda update-function-code \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --image-uri ${{ needs.build-and-push.outputs.image-uri }} \
+            --no-cli-pager
+
+      - name: Wait for update to propagate
+        run: |
+          aws lambda wait function-updated \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }}
+
+      - name: Publish Lambda version
+        id: publish
+        run: |
+          VERSION=$(aws lambda publish-version \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --description "SHA ${{ needs.build-and-push.outputs.image-tag }}" \
+            --query 'Version' \
+            --output text)
+          echo "lambda-version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Shift traffic to new version (weighted alias)
+        run: |
+          # Moves the 'live' alias to point at the newly published version.
+          # Using an alias lets rollback flip a pointer, not re-push an image.
+          aws lambda update-alias \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --name live \
+            --function-version ${{ steps.publish.outputs.lambda-version }} \
+            --no-cli-pager
+
+  # ──────────────────────────────────────────────────────────────
+  # JOB 5 — Health check after deploy
+  # ──────────────────────────────────────────────────────────────
+  health-check:
+    name: Post-Deploy Health Check
+    runs-on: ubuntu-latest
+    needs: deploy
+    outputs:
+      healthy: ${{ steps.check.outputs.healthy }}
+
+    steps:
+      - name: Poll health endpoint
+        id: check
+        # Retry up to 5 times with 15-second back-off before declaring failure.
+        run: |
+          for i in 1 2 3 4 5; do
+            HTTP=$(curl -s -o /dev/null -w "%{http_code}" \
+              --max-time 10 "${{ env.HEALTH_CHECK_URL }}")
+            echo "Attempt ${i}: HTTP ${HTTP}"
+            if [[ "$HTTP" == "200" ]]; then
+              echo "healthy=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "healthy=false" >> "$GITHUB_OUTPUT"
+          exit 1
+
+  # ──────────────────────────────────────────────────────────────
+  # JOB 6 — Rollback (triggered only when health-check fails)
+  # ──────────────────────────────────────────────────────────────
+  rollback:
+    name: Rollback Lambda
+    runs-on: ubuntu-latest
+    needs: [deploy, health-check]
+    # 'failure()' is required — needs.health-check.result == 'failure' alone
+    # won't run the job because GitHub skips jobs when upstreams fail by default.
+    if: failure() && needs.health-check.result == 'failure'
+
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Rollback Lambda alias to previous image
+        run: |
+          PREV="${{ needs.deploy.outputs.previous-image-uri }}"
+          if [[ -z "$PREV" || "$PREV" == "None" ]]; then
+            echo "No previous image URI captured — cannot roll back automatically."
+            exit 1
+          fi
+
+          echo "Rolling back to: ${PREV}"
+
+          aws lambda update-function-code \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --image-uri "${PREV}" \
+            --no-cli-pager
+
+          aws lambda wait function-updated \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }}
+
+          # Re-publish and reroute alias
+          VERSION=$(aws lambda publish-version \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --description "ROLLBACK from SHA ${{ github.sha }}" \
+            --query 'Version' \
+            --output text)
+
+          aws lambda update-alias \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --name live \
+            --function-version "${VERSION}" \
+            --no-cli-pager
+
+          echo "Rollback complete. Lambda alias 'live' now points at version ${VERSION}."
+
+      - name: Notify on rollback
+        if: always()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": ":rotating_light: *Lambda rollback triggered*\nRepo: ${{ github.repository }}\nSHA: `${{ github.sha }}`\nRun: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
